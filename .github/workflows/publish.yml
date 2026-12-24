@@ -1,0 +1,121 @@
+name: Publish
+
+# A new version arrives as a branch `incoming/v<version>`: the main branch plus a folder
+# `incoming` with four files. This turns it into a release and removes the branch.
+#
+# The release is a draft until every file is in it and checked, and becomes public and "latest"
+# in one step, so releases/latest/download/latest.json never names a file that is not there.
+# It is safe to run again: a draft left by a run that failed is made anew, and a version that
+# is already public is never changed.
+
+on:
+  push:
+    branches: ['incoming/v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: check
+        name: Check the files
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          version=${BRANCH#incoming/v}
+          [[ $version =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(-[0-9A-Za-z.-]{1,32})?$ ]] || fail "$BRANCH does not name a version."
+          name="LayerFlow_${version}_x64-setup.exe"
+          expected=$(printf '%s\n' "$name" "$name.sha256" "$name.sig" latest.json | LC_ALL=C sort)
+          found=$(cd incoming && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          [ "$found" = "$expected" ] || fail "The folder does not hold exactly the four files of version $version."
+          cd incoming
+          sha256sum --check --strict "$name.sha256" || fail "The installer does not match its .sha256 file."
+          [ "$(awk '{print $2}' "$name.sha256")" = "$name" ] || fail "The .sha256 file is about another file."
+          jq -e --arg version "$version" --arg signature "$(cat "$name.sig")" \
+            --arg url "https://github.com/$REPO/releases/download/v$version/$name" '
+              .version == $version and (.notes | type == "string" and length <= 4000)
+              and .platforms["windows-x86_64"] == {signature: $signature, url: $url}
+            ' latest.json > /dev/null || fail "latest.json does not describe these files in this repository."
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - id: release
+        name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          tag="v$VERSION"
+          name="LayerFlow_${VERSION}_x64-setup.exe"
+          work=$(mktemp -d)
+          releases() { gh api --paginate "repos/$REPO/releases?per_page=100" --jq "$1"; }
+          # What a release really holds: its files, downloaded again.
+          sums() {
+            rm -rf "$work/there"
+            mkdir "$work/there"
+            gh api "repos/$REPO/releases/$1" --jq '.assets[] | "\(.id) \(.name)"' > "$work/assets"
+            while read -r id file; do
+              gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$id" < /dev/null > "$work/there/$(basename "$file")"
+            done < "$work/assets"
+            (cd "$work/there" && find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0r sha256sum --)
+          }
+          (cd incoming && find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum --) > "$work/ours"
+
+          published=$(releases ".[] | select(.tag_name == \"$tag\" and .draft == false) | .id")
+          if [ -n "$published" ]; then
+            sums "$published" > "$work/theirs"
+            if cmp -s "$work/theirs" "$work/ours"; then
+              echo "::notice::$tag is already public with these files. Nothing to do."
+              exit 0
+            fi
+            fail "$tag is already public with other files. A public version is never replaced: publish a higher one."
+          fi
+
+          for draft in $(releases ".[] | select(.tag_name == \"$tag\" and .draft) | .id"); do
+            echo "Removing a draft left by an earlier run"
+            gh api -X DELETE "repos/$REPO/releases/$draft"
+          done
+
+          jq -r '.notes' incoming/latest.json > "$work/notes.md"
+          gh release create "$tag" incoming/* --repo "$REPO" --draft --title "LayerFlow $VERSION" --notes-file "$work/notes.md"
+          for wait in 2 4 8 16 0; do
+            draft=$(releases ".[] | select(.tag_name == \"$tag\" and .draft) | .id")
+            [ -z "$draft" ] || break
+            sleep "$wait"
+          done
+          [[ $draft =~ ^[0-9]+$ ]] || fail "Expected one draft for $tag."
+          sums "$draft" > "$work/theirs"
+          diff "$work/theirs" "$work/ours" || fail "The files in the draft are not the files that arrived."
+
+          # An older version published late (a run repeated after a newer release) is not "latest".
+          newest=$({ releases '.[] | select(.draft == false) | .tag_name'; echo "$tag"; } | sed 's/^v//; s/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')
+          latest=$([ "$newest" = "$VERSION" ] && echo true || echo false)
+          gh api -X PATCH "repos/$REPO/releases/$draft" -F draft=false -f make_latest="$latest" --jq '.html_url'
+
+      - id: clean
+        name: Remove the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Only the branch this run was started for: a newer push to it has a run of its own.
+          now=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq '.object.sha' 2> /dev/null || true)
+          if [ "$now" = "$GITHUB_SHA" ]; then gh api -X DELETE "repos/$REPO/git/refs/heads/$BRANCH"; fi
