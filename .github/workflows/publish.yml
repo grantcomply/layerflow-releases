@@ -1,16 +1,21 @@
 name: Publish
 
-# A new version arrives as a branch `incoming/v<version>`: the main branch plus a folder
-# `incoming` with four files. This turns it into a release and removes the branch.
+# A new version arrives as a branch: the main branch plus a folder `incoming` with its files.
+# `incoming/v<version>` is LayerFlow for Windows, `incoming/ideas-v<version>` is LayerFlow Ideas
+# for Android. This turns it into a release and removes the branch.
 #
 # The release is a draft until every file is in it and checked, and becomes public and "latest"
 # in one step, so releases/latest/download/latest.json never names a file that is not there.
 # It is safe to run again: a draft left by a run that failed is made anew, and a version that
 # is already public is never changed.
+#
+# "Latest" is LayerFlow for Windows, always: installed copies read latest.json there. A version of
+# LayerFlow Ideas is a pre-release, which GitHub never takes for the latest one. Phones read
+# ideas.json in the release `ideas-feed`, a copy of the one in the newest `ideas-v*` release.
 
 on:
   push:
-    branches: ['incoming/v*']
+    branches: ['incoming/v*', 'incoming/ideas-v*']
 
 permissions:
   contents: write
@@ -37,21 +42,40 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          version=${BRANCH#incoming/v}
-          [[ $version =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(-[0-9A-Za-z.-]{1,32})?$ ]] || fail "$BRANCH does not name a version."
-          name="LayerFlow_${version}_x64-setup.exe"
-          expected=$(printf '%s\n' "$name" "$name.sha256" "$name.sig" latest.json | LC_ALL=C sort)
+          if [[ $BRANCH == incoming/ideas-v* ]]; then
+            product=ideas
+            version=${BRANCH#incoming/ideas-v}
+            # Android's version code is made of these three, and has room for three digits each.
+            [[ $version =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){2}$ ]] || fail "$BRANCH does not name a version."
+            name="LayerFlow-Ideas_$version.apk"
+            files=("$name" "$name.sha256" ideas.json)
+          else
+            product=desktop
+            version=${BRANCH#incoming/v}
+            [[ $version =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(-[0-9A-Za-z.-]{1,32})?$ ]] || fail "$BRANCH does not name a version."
+            name="LayerFlow_${version}_x64-setup.exe"
+            files=("$name" "$name.sha256" "$name.sig" latest.json)
+          fi
+          expected=$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
           found=$(cd incoming && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
-          [ "$found" = "$expected" ] || fail "The folder does not hold exactly the four files of version $version."
+          [ "$found" = "$expected" ] || fail "The folder does not hold exactly the ${#files[@]} files of version $version."
           cd incoming
-          sha256sum --check --strict "$name.sha256" || fail "The installer does not match its .sha256 file."
-          [ "$(awk '{print $2}' "$name.sha256")" = "$name" ] || fail "The .sha256 file is about another file."
-          jq -e --arg version "$version" --arg signature "$(cat "$name.sig")" \
-            --arg url "https://github.com/$REPO/releases/download/v$version/$name" '
-              .version == $version and (.notes | type == "string" and length <= 4000)
-              and .platforms["windows-x86_64"] == {signature: $signature, url: $url}
-            ' latest.json > /dev/null || fail "latest.json does not describe these files in this repository."
+          sha256sum --check --strict "$name.sha256" || fail "$name does not match its .sha256 file."
+          [[ "$(awk '{print $2}' "$name.sha256")" =~ ^(\./)?"$name"$ ]] || fail "The .sha256 file is about another file."
+          if [ "$product" = ideas ]; then
+            jq -e --arg version "$version" --arg sha256 "$(awk '{print $1}' "$name.sha256")" --argjson size "$(stat -c %s "$name")" '
+                (.notes | type == "string" and length <= 4000)
+                and del(.notes) == {version: $version, sha256: $sha256, size: $size}
+              ' ideas.json > /dev/null || fail "ideas.json does not describe this file."
+          else
+            jq -e --arg version "$version" --arg signature "$(cat "$name.sig")" \
+              --arg url "https://github.com/$REPO/releases/download/v$version/$name" '
+                .version == $version and (.notes | type == "string" and length <= 4000)
+                and .platforms["windows-x86_64"] == {signature: $signature, url: $url}
+              ' latest.json > /dev/null || fail "latest.json does not describe these files in this repository."
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "product=$product" >> "$GITHUB_OUTPUT"
 
       - id: release
         name: Make the release
@@ -59,11 +83,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           VERSION: ${{ steps.check.outputs.version }}
+          PRODUCT: ${{ steps.check.outputs.product }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          tag="v$VERSION"
-          name="LayerFlow_${VERSION}_x64-setup.exe"
+          case $PRODUCT in
+            ideas) tag="ideas-v$VERSION" title="LayerFlow Ideas $VERSION (Android)" feed=ideas.json options=(--prerelease) ;;
+            desktop) tag="v$VERSION" title="LayerFlow $VERSION" feed=latest.json options=() ;;
+            *) fail "There is no product $PRODUCT." ;;
+          esac
           work=$(mktemp -d)
           releases() { gh api --paginate "repos/$REPO/releases?per_page=100" --jq "$1"; }
           # What a release really holds: its files, downloaded again.
@@ -93,8 +121,11 @@ jobs:
             gh api -X DELETE "repos/$REPO/releases/$draft"
           done
 
-          jq -r '.notes' incoming/latest.json > "$work/notes.md"
-          gh release create "$tag" incoming/* --repo "$REPO" --draft --title "LayerFlow $VERSION" --notes-file "$work/notes.md"
+          jq -r '.notes' "incoming/$feed" > "$work/notes.md"
+          if [ "$PRODUCT" = ideas ]; then
+            printf '\nFor Android phones. How to install it: see the [front page](https://github.com/%s#layerflow-ideas-for-android).\n' "$REPO" >> "$work/notes.md"
+          fi
+          gh release create "$tag" incoming/* --repo "$REPO" --draft "${options[@]}" --title "$title" --notes-file "$work/notes.md"
           for wait in 2 4 8 16 0; do
             draft=$(releases ".[] | select(.tag_name == \"$tag\" and .draft) | .id")
             [ -z "$draft" ] || break
@@ -105,9 +136,58 @@ jobs:
           diff "$work/theirs" "$work/ours" || fail "The files in the draft are not the files that arrived."
 
           # An older version published late (a run repeated after a newer release) is not "latest".
-          newest=$({ releases '.[] | select(.draft == false) | .tag_name'; echo "$tag"; } | sed 's/^v//; s/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')
-          latest=$([ "$newest" = "$VERSION" ] && echo true || echo false)
+          # Nor is anything but LayerFlow for Windows, whose tags alone begin with a v.
+          newest=$({ releases '.[] | select(.draft == false) | .tag_name'; echo "$tag"; } | sed -n 's/^v//p' | sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')
+          latest=$([ "$PRODUCT" = desktop ] && [ "$newest" = "$VERSION" ] && echo true || echo false)
           gh api -X PATCH "repos/$REPO/releases/$draft" -F draft=false -f make_latest="$latest" --jq '.html_url'
+
+      # Where phones look. Made from the releases as they are, so a run that failed here is put
+      # right by the next one. While the file is replaced a phone finds none, and asks again later.
+      - id: feed
+        name: Tell the phones
+        if: steps.check.outputs.product == 'ideas'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          work=$(mktemp -d)
+          releases() { gh api --paginate "repos/$REPO/releases?per_page=100" --jq "$1"; }
+          # The ideas.json of a public release, or nothing.
+          feed_of() {
+            local id
+            id=$(releases ".[] | select(.tag_name == \"$1\" and .draft == false) | .assets[] | select(.name == \"ideas.json\") | .id")
+            [ -z "$id" ] || gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$id"
+          }
+          newest=$(releases '.[] | select(.draft == false) | .tag_name' | { grep -E '^ideas-v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
+          [ -n "$newest" ] || fail "There is no public version of LayerFlow Ideas."
+          feed_of "$newest" > "$work/ideas.json"
+          jq -e --arg version "${newest#ideas-v}" '.version == $version' "$work/ideas.json" > /dev/null || fail "$newest has no ideas.json of its own."
+          feed_of ideas-feed > "$work/there"
+          if cmp -s "$work/there" "$work/ideas.json"; then
+            echo "::notice::Phones are told of $newest already."
+            exit 0
+          fi
+          if [ -n "$(releases '.[] | select(.tag_name == "ideas-feed" and .draft == false) | .id')" ]; then
+            gh release upload ideas-feed "$work/ideas.json" --repo "$REPO" --clobber
+          else
+            for draft in $(releases '.[] | select(.tag_name == "ideas-feed" and .draft) | .id'); do
+              gh api -X DELETE "repos/$REPO/releases/$draft"
+            done
+            gh release create ideas-feed "$work/ideas.json" --repo "$REPO" --prerelease --latest=false \
+              --title 'For LayerFlow Ideas: which version is the newest' \
+              --notes 'Nothing to download here. LayerFlow Ideas on a phone reads this file to find its updates.'
+          fi
+          for wait in 2 4 8 16 0; do
+            feed_of ideas-feed > "$work/there"
+            if cmp -s "$work/there" "$work/ideas.json"; then
+              echo "::notice::Phones are told of $newest."
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          fail "Phones are not told of $newest yet. Run this again."
 
       - id: clean
         name: Remove the branch
